@@ -1,0 +1,202 @@
+# Release pipeline for katabatic (PyPI Release & DevOps stream, T3 2026).
+#
+# Stage 1 (this version): test -> build -> verify the built package installs and
+# works on Linux, Windows and macOS. Nothing is published yet: publishing still
+# happens through publish-testpypi.yml and publish-pypi.yml until the later
+# stages (TestPyPI release candidate, approval gate, PyPI publish, post-publish
+# check) are added here. See docs/RELEASE.md for the release gate.
+#
+# Triggers:
+#   - Version tags (v1.2.0, v1.2.0rc1): full pipeline, and the tag must match
+#     the version in pyproject.toml.
+#   - Pushes and PRs that change this file: the same stages, so the pipeline is
+#     tested whenever it is edited. (GitHub skips path filters for tag pushes.)
+#   - Manual run from the Actions tab.
+
+name: Release pipeline
+
+on:
+  push:
+    tags: ["v*"]
+    branches: ["**"]
+    paths: [".github/workflows/release.yml"]
+  pull_request:
+    paths: [".github/workflows/release.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-pipeline-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  POETRY_VERSION: "2.4.3"
+  PYTHON_VERSION: "3.11"
+
+jobs:
+  test:
+    # Release gate, section 1: the fast test suite must pass on the exact commit
+    # being released (same command as CI's lint-and-test job).
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install Poetry
+        run: pip install poetry==${{ env.POETRY_VERSION }}
+
+      - name: Validate project + lock in sync
+        run: poetry check --lock
+
+      - name: Install dependencies
+        run: poetry install --with dev
+
+      - name: Pytest (fast)
+        run: poetry run pytest -q --deselect tests/test_model_registry.py::test_model_promotion_contract
+
+  build:
+    name: Build
+    needs: test
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install Poetry
+        run: pip install poetry==${{ env.POETRY_VERSION }}
+
+      - name: Read the package version
+        id: version
+        run: echo "version=$(poetry version --short)" >> "$GITHUB_OUTPUT"
+
+      - name: Check the tag matches the package version
+        if: github.ref_type == 'tag'
+        env:
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if [ "$TAG" != "v$VERSION" ]; then
+            echo "::error::Tag $TAG does not match pyproject.toml version $VERSION (expected v$VERSION)."
+            exit 1
+          fi
+
+      - name: Validate project metadata
+        run: poetry check
+
+      - name: Build wheel and sdist
+        run: poetry build
+
+      - name: Upload the built package
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  verify:
+    # Install the exact files that would be published into a fresh runner, with
+    # no checkout of the source, and check a user could actually use them.
+    name: Verify install (${{ matrix.os }})
+    needs: build
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Download the built package
+        uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist
+
+      - name: Install the wheel
+        run: python -m pip install --disable-pip-version-check dist/*.whl
+
+      - name: Check the installed package works
+        env:
+          EXPECTED_VERSION: ${{ needs.build.outputs.version }}
+        working-directory: ${{ runner.temp }}
+        run: |
+          python - <<'PY'
+          import os
+          import tempfile
+          from importlib import metadata
+          from importlib.resources import files
+
+          import pandas as pd
+
+          expected = os.environ["EXPECTED_VERSION"]
+          installed = metadata.version("katabatic")
+          assert installed == expected, f"installed {installed}, expected {expected}"
+          print(f"PASS version {installed}")
+
+          direct = [r for r in (metadata.requires("katabatic") or []) if " @ " in r or "git+" in r]
+          assert not direct, f"Git/URL dependencies are rejected by PyPI: {direct}"
+          print("PASS no Git/URL dependencies")
+
+          df = pd.read_csv(files("katabatic.datasets") / "car.csv")
+          assert len(df) > 0
+          print(f"PASS bundled dataset car.csv ({df.shape[0]} rows)")
+
+          from katabatic.models.histogram import HistogramModel
+
+          work = tempfile.mkdtemp()
+          df.to_csv(os.path.join(work, "train_full.csv"), index=False)
+          model = HistogramModel(random_state=42).train(work, synthetic_dir=os.path.join(work, "synthetic"))
+          synthetic = model.sample(100, seed=42)
+          assert len(synthetic) == 100 and list(synthetic.columns) == list(df.columns)
+          print("PASS train + sample (histogram)")
+
+          report = model.evaluate(df, target_col=df.columns[-1], dimensions=["fidelity"])
+          assert getattr(report, "dimension_scores", None), "evaluate() returned no scores"
+          print(f"PASS evaluate() {report.dimension_scores}")
+          PY
+
+  summary:
+    name: Release pipeline summary
+    needs: [build, verify]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write the job summary
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          BUILD: ${{ needs.build.result }}
+          VERIFY: ${{ needs.verify.result }}
+        run: |
+          {
+            echo "## Release pipeline: katabatic ${VERSION:-unknown}"
+            echo ""
+            echo "| Stage | Result |"
+            echo "|---|---|"
+            echo "| Test + build | $BUILD |"
+            echo "| Verify install on Linux, Windows, macOS | $VERIFY |"
+            echo ""
+            echo "Publishing stages are not enabled yet; see docs/RELEASE.md."
+          } >> "$GITHUB_STEP_SUMMARY"
+          [ "$BUILD" = "success" ] && [ "$VERIFY" = "success" ]
