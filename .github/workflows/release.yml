@@ -1,17 +1,24 @@
 # Release pipeline for katabatic (PyPI Release & DevOps stream, T3 2026).
 #
-# Stage 1 (this version): test -> build -> verify the built package installs and
-# works on Linux, Windows and macOS. Nothing is published yet: publishing still
-# happens through publish-testpypi.yml and publish-pypi.yml until the later
-# stages (TestPyPI release candidate, approval gate, PyPI publish, post-publish
-# check) are added here. See docs/RELEASE.md for the release gate.
+# Stage 1: test -> build -> verify the built wheel installs and works on Linux,
+#          Windows and macOS.
+# Stage 2: for a release candidate tag (v1.2.0rc1), wait for that version to
+#          appear on TestPyPI, then install it from TestPyPI on Linux, Windows
+#          and macOS and run the same checks. This proves the uploaded files
+#          work, not just the ones built here.
+#
+# This workflow publishes nothing yet. The rc upload itself is still done by
+# publish-testpypi.yml, which runs on the same tag; stage 2 waits for it. Later
+# stages (release notes, approval gate, PyPI publish, post-publish check) move
+# publishing in here. See docs/RELEASE.md for the release gate.
 #
 # Triggers:
 #   - Version tags (v1.2.0, v1.2.0rc1): full pipeline, and the tag must match
-#     the version in pyproject.toml.
-#   - Pushes and PRs that change this file: the same stages, so the pipeline is
-#     tested whenever it is edited. (GitHub skips path filters for tag pushes.)
-#   - Manual run from the Actions tab.
+#     the version in pyproject.toml. Stage 2 runs only for rc tags.
+#   - Pushes and PRs that change this pipeline: stage 1, so it is tested
+#     whenever it is edited. (GitHub skips path filters for tag pushes.)
+#   - Manual run from the Actions tab. Give a TestPyPI version (e.g. 1.1.0) to
+#     also run stage 2 against a version that is already on TestPyPI.
 
 name: Release pipeline
 
@@ -19,10 +26,19 @@ on:
   push:
     tags: ["v*"]
     branches: ["**"]
-    paths: [".github/workflows/release.yml"]
+    paths:
+      - ".github/workflows/release.yml"
+      - ".github/scripts/check_installed_package.py"
   pull_request:
-    paths: [".github/workflows/release.yml"]
+    paths:
+      - ".github/workflows/release.yml"
+      - ".github/scripts/check_installed_package.py"
   workflow_dispatch:
+    inputs:
+      testpypi_version:
+        description: "Also install this version from TestPyPI and check it (e.g. 1.1.0). Leave blank to skip."
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -110,9 +126,10 @@ jobs:
           retention-days: 14
 
   verify:
-    # Install the exact files that would be published into a fresh runner, with
-    # no checkout of the source, and check a user could actually use them.
-    name: Verify install (${{ matrix.os }})
+    # Stage 1: install the exact files that would be published into a fresh
+    # runner and check a user could actually use them. Only the check script is
+    # checked out, so the source tree can't be imported by mistake.
+    name: Verify wheel (${{ matrix.os }})
     needs: build
     runs-on: ${{ matrix.os }}
     strategy:
@@ -123,6 +140,12 @@ jobs:
       run:
         shell: bash
     steps:
+      - name: Check out the check script only
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github/scripts
+          sparse-checkout-cone-mode: false
+
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
@@ -132,71 +155,113 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: dist
-          path: dist
+          path: ${{ runner.temp }}/dist
 
       - name: Install the wheel
+        working-directory: ${{ runner.temp }}
         run: python -m pip install --disable-pip-version-check dist/*.whl
 
       - name: Check the installed package works
         env:
           EXPECTED_VERSION: ${{ needs.build.outputs.version }}
         working-directory: ${{ runner.temp }}
+        run: python "$GITHUB_WORKSPACE/.github/scripts/check_installed_package.py"
+
+  testpypi:
+    # Stage 2: install the release candidate from TestPyPI on each OS and run the
+    # same checks. Runs for rc tags, or by hand with a TestPyPI version.
+    name: Verify TestPyPI (${{ matrix.os }})
+    needs: [build, verify]
+    if: (github.ref_type == 'tag' && contains(github.ref_name, 'rc')) || inputs.testpypi_version != ''
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ inputs.testpypi_version || needs.build.outputs.version }}
+    steps:
+      - name: Check out the check script only
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github/scripts
+          sparse-checkout-cone-mode: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Wait for the version to appear on TestPyPI
+        # publish-testpypi.yml uploads the rc from the same tag, so it may still
+        # be running. Poll for up to 15 minutes.
         run: |
-          python - <<'PY'
-          import os
-          import tempfile
-          from importlib import metadata
-          from importlib.resources import files
+          url="https://test.pypi.org/pypi/katabatic/$VERSION/json"
+          for attempt in $(seq 1 45); do
+            if curl -fsS -o /dev/null "$url"; then
+              echo "katabatic $VERSION is on TestPyPI."
+              exit 0
+            fi
+            echo "Not on TestPyPI yet (attempt $attempt/45), waiting 20s..."
+            sleep 20
+          done
+          echo "::error::katabatic $VERSION did not appear on TestPyPI within 15 minutes. Check the publish-testpypi.yml run."
+          exit 1
 
-          import pandas as pd
+      - name: Install from TestPyPI into a fresh environment
+        # Dependencies come from PyPI; only katabatic comes from TestPyPI. The
+        # simple index can lag the JSON API, so retry a few times.
+        working-directory: ${{ runner.temp }}
+        run: |
+          python -m venv kt
+          if [ "$RUNNER_OS" = "Windows" ]; then py=kt/Scripts/python.exe; else py=kt/bin/python; fi
+          echo "PY=$py" >> "$GITHUB_ENV"
+          for attempt in 1 2 3 4 5; do
+            if "$py" -m pip install --disable-pip-version-check --no-cache-dir \
+                 --index-url https://test.pypi.org/simple/ \
+                 --extra-index-url https://pypi.org/simple/ \
+                 "katabatic==$VERSION"; then
+              exit 0
+            fi
+            echo "Install failed (attempt $attempt/5), waiting 30s..."
+            sleep 30
+          done
+          exit 1
 
-          expected = os.environ["EXPECTED_VERSION"]
-          installed = metadata.version("katabatic")
-          assert installed == expected, f"installed {installed}, expected {expected}"
-          print(f"PASS version {installed}")
-
-          direct = [r for r in (metadata.requires("katabatic") or []) if " @ " in r or "git+" in r]
-          assert not direct, f"Git/URL dependencies are rejected by PyPI: {direct}"
-          print("PASS no Git/URL dependencies")
-
-          df = pd.read_csv(files("katabatic.datasets") / "car.csv")
-          assert len(df) > 0
-          print(f"PASS bundled dataset car.csv ({df.shape[0]} rows)")
-
-          from katabatic.models.histogram import HistogramModel
-
-          work = tempfile.mkdtemp()
-          df.to_csv(os.path.join(work, "train_full.csv"), index=False)
-          model = HistogramModel(random_state=42).train(work, synthetic_dir=os.path.join(work, "synthetic"))
-          synthetic = model.sample(100, seed=42)
-          assert len(synthetic) == 100 and list(synthetic.columns) == list(df.columns)
-          print("PASS train + sample (histogram)")
-
-          report = model.evaluate(df, target_col=df.columns[-1], dimensions=["fidelity"])
-          assert getattr(report, "dimension_scores", None), "evaluate() returned no scores"
-          print(f"PASS evaluate() {report.dimension_scores}")
-          PY
+      - name: Check the installed package works
+        env:
+          EXPECTED_VERSION: ${{ env.VERSION }}
+        working-directory: ${{ runner.temp }}
+        run: '"$PY" "$GITHUB_WORKSPACE/.github/scripts/check_installed_package.py"'
 
   summary:
     name: Release pipeline summary
-    needs: [build, verify]
+    needs: [build, verify, testpypi]
     if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Write the job summary
         env:
           VERSION: ${{ needs.build.outputs.version }}
+          TESTPYPI_VERSION: ${{ inputs.testpypi_version || needs.build.outputs.version }}
           BUILD: ${{ needs.build.result }}
           VERIFY: ${{ needs.verify.result }}
+          TESTPYPI: ${{ needs.testpypi.result }}
         run: |
           {
             echo "## Release pipeline: katabatic ${VERSION:-unknown}"
             echo ""
             echo "| Stage | Result |"
             echo "|---|---|"
-            echo "| Test + build | $BUILD |"
-            echo "| Verify install on Linux, Windows, macOS | $VERIFY |"
+            echo "| 1. Test + build | $BUILD |"
+            echo "| 1. Verify wheel on Linux, Windows, macOS | $VERIFY |"
+            echo "| 2. Verify TestPyPI ${TESTPYPI_VERSION} on Linux, Windows, macOS | $TESTPYPI |"
             echo ""
+            echo "Stage 2 runs only for rc tags or a manual run with a TestPyPI version."
             echo "Publishing stages are not enabled yet; see docs/RELEASE.md."
           } >> "$GITHUB_STEP_SUMMARY"
-          [ "$BUILD" = "success" ] && [ "$VERIFY" = "success" ]
+          [ "$BUILD" = "success" ] && [ "$VERIFY" = "success" ] \
+            && { [ "$TESTPYPI" = "success" ] || [ "$TESTPYPI" = "skipped" ]; }
