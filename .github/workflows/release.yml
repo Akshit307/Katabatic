@@ -6,11 +6,22 @@
 #          appear on TestPyPI, then install it from TestPyPI on Linux, Windows
 #          and macOS and run the same checks. This proves the uploaded files
 #          work, not just the ones built here.
+# Stage 3: build the release notes from CHANGELOG.md (a final release with no
+#          CHANGELOG entry fails here), then, for a final tag (v1.2.0), stop at
+#          the approval gate until a named reviewer approves the release in
+#          GitHub. Reviewers read the notes and stage results in the run summary.
 #
 # This workflow publishes nothing yet. The rc upload itself is still done by
-# publish-testpypi.yml, which runs on the same tag; stage 2 waits for it. Later
-# stages (release notes, approval gate, PyPI publish, post-publish check) move
-# publishing in here. See docs/RELEASE.md for the release gate.
+# publish-testpypi.yml, which runs on the same tag; stage 2 waits for it. The
+# next stage (PyPI publish via Trusted Publishing, then a post-publish check)
+# will need the approval job, so nothing reaches PyPI unapproved. See
+# docs/RELEASE.md for the release gate.
+#
+# Approval gate setup (once, by a repo admin): Settings > Environments > New
+# environment "release-approval" > Required reviewers: the stream leads and the
+# PO (up to 6), and tick "Prevent self-review". Until that environment has
+# reviewers, GitHub creates it unprotected and the approval job passes without
+# waiting, so set it up before the first final release.
 #
 # Triggers:
 #   - Version tags (v1.2.0, v1.2.0rc1): full pipeline, and the tag must match
@@ -18,7 +29,8 @@
 #   - Pushes and PRs that change this pipeline: stage 1, so it is tested
 #     whenever it is edited. (GitHub skips path filters for tag pushes.)
 #   - Manual run from the Actions tab. Give a TestPyPI version (e.g. 1.1.0) to
-#     also run stage 2 against a version that is already on TestPyPI.
+#     also run stage 2 against a version that is already on TestPyPI, and tick
+#     "request approval" to try the approval gate without tagging a release.
 
 name: Release pipeline
 
@@ -29,16 +41,22 @@ on:
     paths:
       - ".github/workflows/release.yml"
       - ".github/scripts/check_installed_package.py"
+      - ".github/scripts/release_notes.py"
   pull_request:
     paths:
       - ".github/workflows/release.yml"
       - ".github/scripts/check_installed_package.py"
+      - ".github/scripts/release_notes.py"
   workflow_dispatch:
     inputs:
       testpypi_version:
         description: "Also install this version from TestPyPI and check it (e.g. 1.1.0). Leave blank to skip."
         type: string
         required: false
+      request_approval:
+        description: "Also run the approval gate (stage 3) for this manual run."
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -237,9 +255,91 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: '"$PY" "$GITHUB_WORKSPACE/.github/scripts/check_installed_package.py"'
 
+  release-notes:
+    # Stage 3a: release notes from CHANGELOG.md plus the stage 1 and 2 results.
+    # Runs only once everything before it passed (stage 2 may be skipped).
+    name: Release notes
+    needs: [build, verify, testpypi]
+    if: >-
+      !cancelled()
+      && needs.verify.result == 'success'
+      && (needs.testpypi.result == 'success' || needs.testpypi.result == 'skipped')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the changelog and the notes script
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: |
+            CHANGELOG.md
+            .github/scripts
+          sparse-checkout-cone-mode: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Build the release notes
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          TESTPYPI_VERSION: ${{ inputs.testpypi_version || needs.build.outputs.version }}
+          TESTPYPI: ${{ needs.testpypi.result }}
+        run: |
+          args=(--version "$VERSION" --output RELEASE_NOTES.md
+                --result "Tests and build=success"
+                --result "Built wheel installs and works on Linux, Windows, macOS=success")
+          if [ "$TESTPYPI" = "success" ]; then
+            args+=(--result "TestPyPI $TESTPYPI_VERSION installs and works on Linux, Windows, macOS=success")
+          fi
+          python .github/scripts/release_notes.py "${args[@]}"
+          cat RELEASE_NOTES.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the release notes
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-notes
+          path: RELEASE_NOTES.md
+          if-no-files-found: error
+          retention-days: 30
+
+  approve:
+    # Stage 3b: the approval gate. For a final tag, or a manual run with
+    # "request approval" ticked, this job waits in the release-approval
+    # environment until a required reviewer approves it in the Actions tab.
+    # Release candidates skip it: they only go to TestPyPI.
+    name: Approve release
+    needs: [build, release-notes]
+    if: >-
+      needs.release-notes.result == 'success'
+      && ((github.ref_type == 'tag' && !contains(github.ref_name, 'rc'))
+          || inputs.request_approval)
+    runs-on: ubuntu-latest
+    environment:
+      name: release-approval
+    steps:
+      - name: Download the release notes
+        uses: actions/download-artifact@v8
+        with:
+          name: release-notes
+
+      - name: Record the approval
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          REF: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          {
+            echo "## Release approved: katabatic $VERSION"
+            echo ""
+            echo "Approved for \`$REF\` at commit \`$SHA\`."
+            echo "The approver is shown on this run's page under Deployments > release-approval."
+            echo ""
+            echo "Next: publish to PyPI with Trusted Publishing (not enabled yet; see docs/RELEASE.md)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
   summary:
     name: Release pipeline summary
-    needs: [build, verify, testpypi]
+    needs: [build, verify, testpypi, release-notes, approve]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -250,6 +350,8 @@ jobs:
           BUILD: ${{ needs.build.result }}
           VERIFY: ${{ needs.verify.result }}
           TESTPYPI: ${{ needs.testpypi.result }}
+          NOTES: ${{ needs.release-notes.result }}
+          APPROVE: ${{ needs.approve.result }}
         run: |
           {
             echo "## Release pipeline: katabatic ${VERSION:-unknown}"
@@ -259,9 +361,14 @@ jobs:
             echo "| 1. Test + build | $BUILD |"
             echo "| 1. Verify wheel on Linux, Windows, macOS | $VERIFY |"
             echo "| 2. Verify TestPyPI ${TESTPYPI_VERSION} on Linux, Windows, macOS | $TESTPYPI |"
+            echo "| 3. Release notes from CHANGELOG.md | $NOTES |"
+            echo "| 3. Approval gate | $APPROVE |"
             echo ""
             echo "Stage 2 runs only for rc tags or a manual run with a TestPyPI version."
+            echo "The approval gate runs only for final tags or a manual run that requests it."
             echo "Publishing stages are not enabled yet; see docs/RELEASE.md."
           } >> "$GITHUB_STEP_SUMMARY"
-          [ "$BUILD" = "success" ] && [ "$VERIFY" = "success" ] \
-            && { [ "$TESTPYPI" = "success" ] || [ "$TESTPYPI" = "skipped" ]; }
+          ok() { [ "$1" = "success" ] || [ "$1" = "skipped" ]; }
+          [ "$BUILD" = "success" ] && [ "$VERIFY" = "success" ] && ok "$TESTPYPI" \
+            && [ "$NOTES" = "success" ] && ok "$APPROVE"
+
